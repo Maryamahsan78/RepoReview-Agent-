@@ -122,18 +122,32 @@ Rules:
 
 
 # ------------------------------------------------------------------ the agent loop
+def _discover_models(client):
+    """Flash models that THIS key can really use (names change over time), used when the pinned names are not found."""
+    try:
+        names = [m.name.replace('models/', '') for m in client.models.list() if 'generateContent' in (m.supported_actions or [])]
+    except Exception: return []
+    bad = ('image', 'tts', 'live', 'audio', 'omni', 'embedding', 'robotics', 'computer')
+    return [n for n in names if 'flash' in n and not any(b in n for b in bad) and n not in MODELS]
+
+
 def _generate(client, contents, config, tries=3):
-    """Retry on busy/quota errors (503/429/500/504), then switch to the next model."""
-    last = None
-    for model in MODELS:
+    """Retry on busy/quota errors (503/429/500/504), skip model names that are not found (404), then try the models this key can see."""
+    last, order, discovered = None, list(MODELS), False
+    i = 0
+    while i < len(order):
+        model = order[i]; i += 1
         for attempt in range(tries):
             try: return client.models.generate_content(model=model, contents=contents, config=config), model
             except errors.APIError as e:
                 last = e
                 if e.code in (429, 500, 503, 504): time.sleep(3 * (attempt + 1)); continue
-                if e.code == 404: break                      # model name not available for this key: try the next one
+                if e.code == 404: break                      # model not available for this key: next one
                 raise
-    raise RuntimeError(f'All Gemini models were busy or unavailable ({getattr(last, "code", "?")}). Please try again in a few minutes.')
+        if i == len(order) and not discovered:
+            discovered = True; order += _discover_models(client)[:4]
+    detail = f'{getattr(last, "code", "?")}: {str(getattr(last, "message", last))[:200]}'
+    raise RuntimeError(f'No Gemini model could answer ({detail}). Tried: {", ".join(order)}.')
 
 
 def parse_facts(text):
