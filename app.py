@@ -3,6 +3,8 @@ Secrets needed: GEMINI_API_KEY (required), GITHUB_TOKEN (optional, read-only pub
 import os
 import streamlit as st
 from google import genai
+from google.genai import types
+import time
 import agent_core as ac
 
 st.set_page_config(page_title='GitHub Repo Reviewer Agent', layout='wide')
@@ -14,12 +16,19 @@ def secret(name):
     except Exception: return os.environ.get(name)
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def review_repo(repo):
-    """Cached for one hour per repo, so repeated clicks do not use up the Gemini quota."""
-    ac.configure(secret('GITHUB_TOKEN')); client = genai.Client(api_key=secret('GEMINI_API_KEY'))
-    try: return ac.run_agent(client, repo)
-    except Exception as e: return {'repo': repo, 'error': f'{type(e).__name__}: {str(e)[:200]}', 'calls': []}
+@st.cache_resource
+def _cache(): return {}                     # repo -> (time, result); a simple one-hour cache so repeated clicks do not use up the Gemini quota
+
+
+def review_repo(repo, on_event):
+    hit = _cache().get(repo)
+    if hit and time.time() - hit[0] < 3600: on_event('Using the result from the last hour for this repo.'); return hit[1]
+    ac.configure(secret('GITHUB_TOKEN'))
+    client = genai.Client(api_key=secret('GEMINI_API_KEY'), http_options=types.HttpOptions(timeout=45_000))      # 45 s per Gemini call, so the app can never hang
+    try: res = ac.run_agent(client, repo, deadline_s=120, on_event=on_event)
+    except Exception as e: res = {'repo': repo, 'error': f'{type(e).__name__}: {str(e)[:200]}', 'calls': []}
+    if not res.get('error'): _cache()[repo] = (time.time(), res)
+    return res
 
 
 st.title('GitHub Repo Reviewer Agent')
@@ -36,7 +45,9 @@ if go:
     if not repo: st.warning('Please enter a repo like owner/name or a GitHub URL.')
     elif st.session_state['used'] >= MAX_PER_SESSION: st.warning('Session limit reached (this protects the free API quota). Refresh the page to start a new session.')
     else:
-        with st.spinner(f'Agent is exploring {repo}...'): res = review_repo(repo)
+        with st.status(f'Agent is exploring {repo} (up to 2 minutes)...', expanded=True) as status:
+            res = review_repo(repo, lambda t: status.write(t))
+            status.update(label='Done' if not res.get('error') else 'Stopped', state='complete' if not res.get('error') else 'error', expanded=False)
         st.session_state['used'] += 1; st.session_state['result'] = res
 
 res = st.session_state.get('result')
