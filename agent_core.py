@@ -131,22 +131,26 @@ def _discover_models(client):
     return [n for n in names if 'flash' in n and not any(b in n for b in bad) and n not in MODELS]
 
 
-def _generate(client, contents, config, tries=3):
-    """Retry on busy/quota errors (503/429/500/504), skip model names that are not found (404), then try the models this key can see."""
+def _generate(client, contents, config, deadline, tries=2):
+    """Retry on busy/quota errors (503/429/500/504), skip model names that are not found (404) or that time out, then try the models this key can see."""
     last, order, discovered = None, list(MODELS), False
     i = 0
     while i < len(order):
         model = order[i]; i += 1
         for attempt in range(tries):
+            if time.time() > deadline: raise RuntimeError('Time limit reached while waiting for Gemini. Please try again in a few minutes.')
             try: return client.models.generate_content(model=model, contents=contents, config=config), model
             except errors.APIError as e:
                 last = e
-                if e.code in (429, 500, 503, 504): time.sleep(3 * (attempt + 1)); continue
+                if e.code in (429, 500, 503, 504): time.sleep(2 * (attempt + 1)); continue
                 if e.code == 404: break                      # model not available for this key: next one
                 raise
+            except Exception as e:
+                if isinstance(e, TimeoutError) or 'timeout' in type(e).__name__.lower(): last = e; break      # this model did not answer in time: next one
+                raise
         if i == len(order) and not discovered:
-            discovered = True; order += _discover_models(client)[:4]
-    detail = f'{getattr(last, "code", "?")}: {str(getattr(last, "message", last))[:200]}'
+            discovered = True; order += _discover_models(client)[:3]
+    detail = f'{getattr(last, "code", type(last).__name__)}: {str(getattr(last, "message", last))[:200]}'
     raise RuntimeError(f'No Gemini model could answer ({detail}). Tried: {", ".join(order)}.')
 
 
@@ -163,8 +167,9 @@ def parse_facts(text):
     return review, facts
 
 
-def run_agent(client, repo_text, max_steps=8):
-    """Returns {'repo', 'review', 'facts', 'calls', 'model', 'error'}."""
+def run_agent(client, repo_text, max_steps=8, deadline_s=120, on_event=None):
+    """Returns {'repo', 'review', 'facts', 'calls', 'model', 'error'}. on_event(text) is called with progress messages."""
+    emit = on_event or (lambda t: None); deadline = time.time() + deadline_s
     repo = parse_repo(repo_text)
     if not repo: return {'error': 'Please enter a public repo as owner/name or a GitHub URL.', 'calls': []}
     calls = []; model_used = None
@@ -172,13 +177,15 @@ def run_agent(client, repo_text, max_steps=8):
     config = types.GenerateContentConfig(system_instruction=SYSTEM, tools=TOOLS, temperature=0.2, automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
     text = None
     for step in range(max_steps):
-        resp, model_used = _generate(client, contents, config)
+        emit(f'Step {step + 1}: asking Gemini what to do next...')
+        try: resp, model_used = _generate(client, contents, config, deadline)
+        except RuntimeError as e: return {'repo': repo, 'error': str(e), 'calls': calls, 'model': model_used}
         fcs = resp.function_calls
         if not fcs: text = resp.text; break
         contents.append(resp.candidates[0].content)
         parts = []
         for fc in fcs:
-            args = dict(fc.args or {}); fn = TOOL_MAP.get(fc.name)
+            args = dict(fc.args or {}); fn = TOOL_MAP.get(fc.name); emit(f'Step {step + 1}: running tool {fc.name}')
             if fn is None: out = {'error': f'Unknown tool {fc.name}.'}
             elif parse_repo(str(args.get('repo', ''))) != repo: out = {'error': f'You may only inspect {repo}.'}     # blocks injected instructions that point at other repos
             else:
