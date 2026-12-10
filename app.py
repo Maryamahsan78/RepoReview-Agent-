@@ -8,6 +8,7 @@ import agent_core as ac
 
 st.set_page_config(page_title='GitHub Repo Reviewer Agent', layout='wide')
 MAX_PER_SESSION = 5
+CACHE_VERSION = 'v2.0'                      # change this when the agent changes, so old cached results are never shown
 LABELS = {'has_readme': 'README', 'has_license': 'License', 'has_tests': 'Tests', 'has_ci_workflow': 'CI workflow', 'has_dependency_file': 'Dependency file', 'has_gitignore': '.gitignore',
           'secrets_found': 'Secrets found', 'readme_has_install': 'README: install steps', 'readme_has_usage': 'README: how to run', 'readme_has_demo': 'README: demo / screenshot',
           'readme_has_results': 'README: results', 'readme_has_limitations': 'README: limitations'}
@@ -23,13 +24,13 @@ def _cache(): return {}                     # repo -> (time, result); a simple o
 
 
 def review_repo(repo, on_event):
-    hit = _cache().get(repo)
+    key = (CACHE_VERSION, repo); hit = _cache().get(key)
     if hit and time.time() - hit[0] < 3600: on_event('Using the result from the last hour for this repo.'); return hit[1]
     ac.configure(secret('GITHUB_TOKEN'))
     client = genai.Client(api_key=secret('GEMINI_API_KEY'), http_options=types.HttpOptions(timeout=45_000))      # 45 s per Gemini call, so the app can never hang
     try: res = ac.run_agent(client, repo, on_event=on_event)
     except Exception as e: res = {'repo': repo, 'error': f'{type(e).__name__}: {str(e)[:200]}', 'calls': []}
-    if not res.get('error'): _cache()[repo] = (time.time(), res)
+    if not res.get('error'): _cache()[key] = (time.time(), res)
     return res
 
 
