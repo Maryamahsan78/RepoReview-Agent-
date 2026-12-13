@@ -89,6 +89,6 @@ if res:
                     st.caption(rq.get('note', ''))
     if res.get('calls'):
         with st.expander(f"Tools the agent called ({len(res['calls'])})", expanded=False):
-            for c in res['calls']: st.write(f"{c['step']}. `{c['tool']}` {c['args']} " + ('' if c['ok'] else f"-> error: {c['error']}"))
+            for n, c in enumerate(res['calls'], 1): st.write(f"{n}. `{c['tool']}` {c['args']} " + ('' if c['ok'] else f"-> error: {c['error']}"))
             if res.get('nudges'): st.caption(f"The agent tried to answer early {res['nudges']} time(s) and was sent back to finish the required checks.")
             if res.get('model'): st.caption(f"Model: {res['model']}")
